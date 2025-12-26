@@ -18,6 +18,14 @@
 #define _LINUX_ION_H
 
 #include <linux/types.h>
+#include <linux/dma-direction.h>
+#include <linux/dma-buf.h>
+
+dma_addr_t ion_iovmm_map(struct dma_buf_attachment *attachment,
+			 off_t offset, size_t size,
+			 enum dma_data_direction direction, int id);
+void ion_iovmm_unmap(struct dma_buf_attachment *attachment, dma_addr_t iova);
+
 
 struct ion_handle;
 /**
@@ -58,6 +66,11 @@ enum ion_heap_type {
 #define ION_FLAG_CACHED_NEEDS_SYNC 2	/* mappings of this buffer will created
 					   at mmap time, if this is set
 					   caches must be managed manually */
+#define ION_FLAG_PRESERVE_KMAP 4	/* deprecated. ignored. */
+#define ION_FLAG_NOZEROED 8		/* Allocated buffer is not initialized
+					   with zero value and userspace is not
+					   able to access the buffer
+					 */
 
 #ifdef __KERNEL__
 struct ion_device;
@@ -239,6 +252,35 @@ int ion_share_dma_buf_fd(struct ion_client *client, struct ion_handle *handle);
  */
 struct ion_handle *ion_import_dma_buf(struct ion_client *client, int fd);
 
+struct device;
+/**
+ * ion_register_special_device() - register a special device
+ * @dev: ion_device
+ * @special: the special device that needs dma mapping kept until the buffer is
+ *           freed
+ *
+ * This registers a special device that needs dma address mapped by
+ * dma_buf_map_attachment() kept until the buffer is freed and prevents not to
+ * unmap the dma address when dma_buf_unmap_attachment().
+ * Returns -EBUSY if a device is already registered.
+ */
+int ion_register_special_device(struct ion_device *dev, struct device *special);
+
+/**
+ * ion_iovmm_map() - map buffer to the address space for the special device
+ * @attachment: attachment of dma_buf that is the result of dma_buf_attach()
+ * @offset: offset that starts mapping
+ * @size: size of the mapping
+ * @direction: whether the device read or write
+ * @id: id of the part of the address space
+
+ * return dma address if the buffer has a dma address.
+ * return minus error number if mapping fails.
+ */
+dma_addr_t ion_iovmm_map(struct dma_buf_attachment *attachment,
+		     off_t offset, size_t size,
+		     enum dma_data_direction direction, int id);
+
 #endif /* __KERNEL__ */
 
 /**
@@ -363,11 +405,22 @@ struct ion_custom_data {
 #define ION_IOC_SYNC		_IOWR(ION_IOC_MAGIC, 7, struct ion_fd_data)
 
 /**
+ * DOC: ION_IOC_SYNC_INV - invalidates a shared file descriptors for cpu
+ */
+#define ION_IOC_SYNC_INV	_IOWR(ION_IOC_MAGIC, 8, struct ion_fd_data)
+
+/**
  * DOC: ION_IOC_CUSTOM - call architecture specific ion ioctl
  *
  * Takes the argument of the architecture specific ioctl to call and
  * passes appropriate userdata for that ioctl
  */
 #define ION_IOC_CUSTOM		_IOWR(ION_IOC_MAGIC, 6, struct ion_custom_data)
+
+#if defined(CONFIG_ION_EXYNOS_DEBUG_VERBOSE)
+#define ION_DBG(format, args...)	pr_info(format, ##args)
+#else
+#define ION_DBG(format, args...)	do { } while (0)
+#endif
 
 #endif /* _LINUX_ION_H */

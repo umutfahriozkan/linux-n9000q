@@ -36,6 +36,16 @@
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
 #include <linux/dma-buf.h>
+#include <linux/highmem.h>
+
+#ifdef CONFIG_ARM
+#include <asm/atomic.h>
+#include <asm/tlbflush.h>
+#include <asm/cacheflush.h>
+#include <asm/outercache.h>
+#endif
+
+#include <plat/iovmm.h>
 
 #include "ion_priv.h"
 
@@ -58,6 +68,11 @@ struct ion_device {
 			      unsigned long arg);
 	struct rb_root clients;
 	struct dentry *debug_root;
+	struct device *special_dev;
+	struct semaphore vm_sem;
+	atomic_t page_idx;
+	struct vm_struct *reserved_vm_area;
+	pte_t **pte;
 };
 
 /**
@@ -104,17 +119,6 @@ struct ion_handle {
 	unsigned int kmap_cnt;
 };
 
-bool ion_buffer_fault_user_mappings(struct ion_buffer *buffer)
-{
-        return ((buffer->flags & ION_FLAG_CACHED) &&
-                !(buffer->flags & ION_FLAG_CACHED_NEEDS_SYNC));
-}
-
-bool ion_buffer_cached(struct ion_buffer *buffer)
-{
-        return !!(buffer->flags & ION_FLAG_CACHED);
-}
-
 /* this function should only be called while dev->lock is held */
 static void ion_buffer_add(struct ion_device *dev,
 			   struct ion_buffer *buffer)
@@ -143,6 +147,8 @@ static void ion_buffer_add(struct ion_device *dev,
 
 static int ion_buffer_alloc_dirty(struct ion_buffer *buffer);
 
+static void *ion_buffer_kmap_get(struct ion_buffer *buffer);
+static int ion_buffer_put(struct ion_buffer *buffer);
 static bool ion_heap_drain_freelist(struct ion_heap *heap);
 /* this function should only be called while dev->lock is held */
 static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
@@ -157,8 +163,10 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 	int i, ret;
 
 	buffer = kzalloc(sizeof(struct ion_buffer), GFP_KERNEL);
-	if (!buffer)
+	if (!buffer) {
+		pr_err("%s: failed to allocate ion_buffer\n", __func__);
 		return ERR_PTR(-ENOMEM);
+	}
 
 	buffer->heap = heap;
 	buffer->flags = flags;
@@ -167,6 +175,8 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 	ret = heap->ops->allocate(heap, buffer, len, align, flags);
 
 	if (ret) {
+		pr_err("%s: failed to allocate buffer from heap '%s'\n",
+				__func__, heap->name ? heap->name : "");
 		if (!(heap->flags & ION_HEAP_FLAG_DEFER_FREE))
 			goto err2;
 
@@ -182,6 +192,8 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 
 	table = heap->ops->map_dma(heap, buffer);
 	if (IS_ERR_OR_NULL(table)) {
+		pr_err("%s: failed to obtain sgtable from heap '%s'\n",
+				__func__, heap->name ? heap->name : "");
 		heap->ops->free(buffer);
 		kfree(buffer);
 		return ERR_PTR(PTR_ERR(table));
@@ -206,6 +218,7 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 	buffer->dev = dev;
 	buffer->size = len;
 	INIT_LIST_HEAD(&buffer->vmas);
+	INIT_LIST_HEAD(&buffer->iovas);
 	mutex_init(&buffer->lock);
 	/* this will set up dma addresses for the sglist -- it is not
 	   technically correct as per the dma api -- a specific
@@ -220,6 +233,7 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 	mutex_lock(&dev->buffer_lock);
 	ion_buffer_add(dev, buffer);
 	mutex_unlock(&dev->buffer_lock);
+
 	return buffer;
 
 err:
@@ -230,10 +244,20 @@ err2:
 	return ERR_PTR(ret);
 }
 
+static void ion_buffer_kmap_put(struct ion_buffer *buffer);
+
 static void _ion_buffer_destroy(struct ion_buffer *buffer)
 {
+	struct ion_iovm_map *iovm_map;
+	struct ion_iovm_map *tmp;
+
 	if (WARN_ON(buffer->kmap_cnt > 0))
 		buffer->heap->ops->unmap_kernel(buffer->heap, buffer);
+	list_for_each_entry_safe(iovm_map, tmp, &buffer->iovas, list) {
+		iovmm_unmap(iovm_map->dev, iovm_map->iova);
+		list_del(&iovm_map->list);
+		kfree(iovm_map);
+	}
 	buffer->heap->ops->unmap_dma(buffer->heap, buffer);
 	buffer->heap->ops->free(buffer);
 	if (buffer->flags & ION_FLAG_CACHED)
@@ -308,8 +332,10 @@ static struct ion_handle *ion_handle_create(struct ion_client *client,
 	struct ion_handle *handle;
 
 	handle = kzalloc(sizeof(struct ion_handle), GFP_KERNEL);
-	if (!handle)
+	if (!handle) {
+		pr_err("%s: failed to allocate ion_handle\n", __func__);
 		return ERR_PTR(-ENOMEM);
+	}
 	kref_init(&handle->ref);
 	rb_init_node(&handle->node);
 	handle->client = client;
@@ -410,6 +436,32 @@ static void ion_handle_add(struct ion_client *client, struct ion_handle *handle)
 	rb_insert_color(&handle->node, &client->handles);
 }
 
+static void ion_showmem(struct ion_device *dev)
+{
+	struct rb_node *n;
+	struct ion_heap *heap;
+	size_t sizes[ION_NUM_HEAPS] = {0};
+
+	pr_info("#=#=#=#=#=#= ION MEMSHOW =#=#=#=#=#=#=#=#=#=#=#=#\n");
+
+	for (n = rb_first(&dev->buffers); n != NULL; n = rb_next(n)) {
+		struct ion_buffer *buffer =
+				rb_entry(n, struct ion_buffer, node);
+
+		sizes[buffer->heap->id] += buffer->size;
+	}
+
+	plist_for_each_entry(heap, &dev->heaps, node) {
+		pr_info(":::: heap %d: %s (total size: %#x)::::\n",
+			heap->id, heap->name ? heap->name : "",
+			sizes[heap->id]);
+		if (heap->showmem) {
+			pr_info("--> more information about the heap:\n");
+			heap->showmem(heap);
+		}
+	}
+}
+
 struct ion_handle *ion_alloc(struct ion_client *client, size_t len,
 			     size_t align, unsigned int heap_id_mask,
 			     unsigned int flags)
@@ -427,10 +479,9 @@ struct ion_handle *ion_alloc(struct ion_client *client, size_t len,
 	 * request of the caller allocate from it.  Repeat until allocate has
 	 * succeeded or all heaps have been tried
 	 */
+	len = PAGE_ALIGN(len);
 	if (WARN_ON(!len))
 		return ERR_PTR(-EINVAL);
-
-	len = PAGE_ALIGN(len);
 
 	down_read(&dev->lock);
 	plist_for_each_entry(heap, &dev->heaps, node) {
@@ -443,11 +494,16 @@ struct ion_handle *ion_alloc(struct ion_client *client, size_t len,
 	}
 	up_read(&dev->lock);
 
-	if (buffer == NULL)
+	if (buffer == NULL) {
+		pr_err("%s: heap_id_mask %#x not found\n",
+				__func__, heap_id_mask);
 		return ERR_PTR(-ENODEV);
+	}
 
-	if (IS_ERR(buffer))
-		return ERR_PTR(PTR_ERR(buffer));
+	if (IS_ERR(buffer)) {
+		handle = (void *)buffer;
+		goto out;
+	}
 
 	handle = ion_handle_create(client, buffer);
 
@@ -461,6 +517,14 @@ struct ion_handle *ion_alloc(struct ion_client *client, size_t len,
 		mutex_lock(&client->lock);
 		ion_handle_add(client, handle);
 		mutex_unlock(&client->lock);
+	}
+out:
+	if (IS_ERR(handle)) {
+		pr_err("%s failed!\n", __func__);
+		pr_err("    len %#x align %d heap_id_mask %#x flags %#x\n",
+					len, align, heap_id_mask, flags);
+		if (PTR_ERR(handle) == -ENOMEM)
+			ion_showmem(dev);
 	}
 
 
@@ -507,6 +571,10 @@ int ion_phys(struct ion_client *client, struct ion_handle *handle,
 		mutex_unlock(&client->lock);
 		return -ENODEV;
 	}
+
+	mutex_lock(&buffer->lock);
+	ion_buffer_make_ready(buffer);
+	mutex_unlock(&buffer->lock);
 	mutex_unlock(&client->lock);
 	ret = buffer->heap->ops->phys(buffer->heap, buffer, addr, len);
 	return ret;
@@ -526,6 +594,9 @@ static void *ion_buffer_kmap_get(struct ion_buffer *buffer)
 		return vaddr;
 	buffer->vaddr = vaddr;
 	buffer->kmap_cnt++;
+
+	ion_buffer_make_ready(buffer);
+
 	return vaddr;
 }
 
@@ -746,6 +817,9 @@ struct sg_table *ion_sg_table(struct ion_client *client,
 	}
 	buffer = handle->buffer;
 	table = buffer->sg_table;
+	mutex_lock(&buffer->lock);
+	ion_buffer_make_ready(buffer);
+	mutex_unlock(&buffer->lock);
 	mutex_unlock(&client->lock);
 	return table;
 }
@@ -791,9 +865,16 @@ static void ion_buffer_sync_for_device(struct ion_buffer *buffer,
 				       struct device *dev,
 				       enum dma_data_direction dir)
 {
-	struct scatterlist *sg;
 	int i;
 	struct ion_vma_list *vma_list;
+	struct scatterlist *sg;
+
+	mutex_lock(&buffer->lock);
+	ion_buffer_make_ready(buffer);
+	mutex_unlock(&buffer->lock);
+
+	if (!ion_buffer_cached(buffer))
+		return;
 
 	pr_debug("%s: syncing for device %s\n", __func__,
 		 dev ? dev_name(dev) : "null");
@@ -808,6 +889,7 @@ static void ion_buffer_sync_for_device(struct ion_buffer *buffer,
 		dma_sync_sg_for_device(dev, sg, 1, dir);
 		clear_bit(i, buffer->dirty);
 	}
+
 	list_for_each_entry(vma_list, &buffer->vmas, list) {
 		struct vm_area_struct *vma = vma_list->vma;
 
@@ -882,11 +964,28 @@ static int ion_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	struct ion_buffer *buffer = dmabuf->priv;
 	int ret = 0;
 
+	if (buffer->flags & ION_FLAG_NOZEROED) {
+		pr_err("%s: mmap non-zeroed buffer to user is prohibited!\n",
+			__func__);
+		return -EINVAL;
+	}
+
+	if ((((vma->vm_pgoff << PAGE_SHIFT) >= buffer->size)) ||
+		((vma->vm_end - vma->vm_start) >
+			 (buffer->size - (vma->vm_pgoff << PAGE_SHIFT)))) {
+		pr_err("%s: trying to map outside of buffer.\n", __func__);
+		return -EINVAL;
+	}
+
 	if (!buffer->heap->ops->map_user) {
 		pr_err("%s: this heap does not define a method for mapping "
 		       "to userspace\n", __func__);
 		return -EINVAL;
 	}
+
+	mutex_lock(&buffer->lock);
+	ion_buffer_make_ready(buffer);
+	mutex_unlock(&buffer->lock);
 
 	if (ion_buffer_fault_user_mappings(buffer)) {
 		vma->vm_private_data = buffer;
@@ -902,10 +1001,6 @@ static int ion_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
 	/* now map it to userspace */
 	ret = buffer->heap->ops->map_user(buffer->heap, buffer, vma);
 	mutex_unlock(&buffer->lock);
-
-	if (ret)
-		pr_err("%s: failure mapping buffer to userspace\n",
-		       __func__);
 
 	return ret;
 }
@@ -1074,8 +1169,54 @@ static int ion_sync_for_device(struct ion_client *client, int fd)
 	}
 	buffer = dmabuf->priv;
 
-	dma_sync_sg_for_device(NULL, buffer->sg_table->sgl,
-			       buffer->sg_table->nents, DMA_BIDIRECTIONAL);
+	if (!ion_buffer_cached(buffer) ||
+			ion_buffer_fault_user_mappings(buffer)) {
+		dma_buf_put(dmabuf);
+		return 0;
+	}
+
+	if (!ion_buffer_need_flush_all(buffer))
+		ion_device_sync(buffer->dev, buffer->sg_table,
+				DMA_BIDIRECTIONAL, ion_buffer_flush, false);
+	else
+		flush_all_cpu_caches();
+
+	dma_buf_put(dmabuf);
+	return 0;
+}
+
+static int ion_sync_for_cpu(struct ion_client *client, int fd)
+{
+	struct dma_buf *dmabuf;
+	struct ion_buffer *buffer;
+
+	dmabuf = dma_buf_get(fd);
+	if (IS_ERR_OR_NULL(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	/* if this memory came from ion */
+	if (dmabuf->ops != &dma_buf_ops) {
+	  pr_err("%s: can not sync dmabuf from another exporter\n",
+		       __func__);
+		dma_buf_put(dmabuf);
+		return -EINVAL;
+	}
+	buffer = dmabuf->priv;
+
+	if (!ion_buffer_cached(buffer) ||
+			ion_buffer_fault_user_mappings(buffer)) {
+		dma_buf_put(dmabuf);
+		return 0;
+	}
+
+	if (!ion_buffer_need_flush_all(buffer))
+		ion_device_sync(buffer->dev, buffer->sg_table,
+				DMA_FROM_DEVICE, dmac_unmap_area,
+				!(buffer->flags & ION_FLAG_READY_TO_USE));
+	else
+		flush_all_cpu_caches();
+
+	buffer->flags |= ION_FLAG_READY_TO_USE;
 	dma_buf_put(dmabuf);
 	return 0;
 }
@@ -1159,6 +1300,15 @@ static long ion_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 				   sizeof(struct ion_fd_data)))
 			return -EFAULT;
 		ion_sync_for_device(client, data.fd);
+		break;
+	}
+	case ION_IOC_SYNC_INV:
+	{
+		struct ion_fd_data data;
+		if (copy_from_user(&data, (void __user *)arg,
+				   sizeof(struct ion_fd_data)))
+			return -EFAULT;
+		ion_sync_for_cpu(client, data.fd);
 		break;
 	}
 	case ION_IOC_CUSTOM:
@@ -1286,6 +1436,63 @@ static int ion_debug_heap_show(struct seq_file *s, void *unused)
 	return 0;
 }
 
+#ifdef CONFIG_ION_EXYNOS
+int exynos_ion_debug_heap_show(struct ion_heap *heap)
+{
+	struct ion_device *dev = heap->dev;
+	struct rb_node *n;
+	size_t total_size = 0;
+	size_t total_orphaned_size = 0;
+
+	ION_DBG("%16.s %16.s %16.s\n", "client", "pid", "size");
+	ION_DBG("----------------------------------------------------\n");
+
+	for (n = rb_first(&dev->clients); n; n = rb_next(n)) {
+		struct ion_client *client = rb_entry(n, struct ion_client,
+						     node);
+		size_t size = ion_debug_heap_total(client, heap->id);
+		if (!size)
+			continue;
+		if (client->task) {
+			char task_comm[TASK_COMM_LEN];
+
+			get_task_comm(task_comm, client->task);
+			ION_DBG("%16.s %16u %16u\n", task_comm,
+				   client->pid, size);
+		} else {
+			ION_DBG("%16.s %16u %16u\n", client->name,
+				   client->pid, size);
+		}
+	}
+	ION_DBG("----------------------------------------------------\n");
+	ION_DBG("orphaned allocations (info is from last known client):"
+		   "\n");
+	mutex_lock(&dev->buffer_lock);
+	for (n = rb_first(&dev->buffers); n; n = rb_next(n)) {
+		struct ion_buffer *buffer = rb_entry(n, struct ion_buffer,
+						     node);
+		if (buffer->heap->id != heap->id)
+			continue;
+		total_size += buffer->size;
+		if (!buffer->handle_count) {
+			ION_DBG("%16.s %16u %16u %d %d\n", buffer->task_comm,
+				   buffer->pid, buffer->size, buffer->kmap_cnt,
+				   atomic_read(&buffer->ref.refcount));
+			total_orphaned_size += buffer->size;
+		}
+	}
+	mutex_unlock(&dev->buffer_lock);
+
+	ION_DBG("----------------------------------------------------\n");
+	ION_DBG("%16.s %16u\n", "total orphaned",
+		   total_orphaned_size);
+	pr_info("%16.s %16u\n", "total ", total_size);
+	pr_info("----------------------------------------------------\n");
+
+	return 0;
+}
+#endif
+
 static int ion_debug_heap_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, ion_debug_heap_show, inode->i_private);
@@ -1342,8 +1549,8 @@ static bool ion_heap_drain_freelist(struct ion_heap *heap)
 		return false;
 	rt_mutex_lock(&heap->lock);
 	list_for_each_entry_safe(buffer, tmp, &heap->free_list, list) {
-		_ion_buffer_destroy(buffer);
 		list_del(&buffer->list);
+		_ion_buffer_destroy(buffer);
 	}
 	BUG_ON(!list_empty(&heap->free_list));
 	rt_mutex_unlock(&heap->lock);
@@ -1384,6 +1591,126 @@ void ion_device_add_heap(struct ion_device *dev, struct ion_heap *heap)
 	up_write(&dev->lock);
 }
 
+#define VM_PAGE_COUNT_WIDTH 4
+#define VM_PAGE_COUNT 4
+
+static void ion_device_sync_and_unmap(unsigned long vaddr,
+					pte_t *ptep, size_t size,
+					enum dma_data_direction dir,
+					ion_device_sync_func sync, bool memzero)
+{
+	int i;
+
+	flush_cache_vmap(vaddr, vaddr + size);
+
+	if (memzero)
+		memset((void *) vaddr, 0, size);
+
+	if (sync)
+		sync((void *) vaddr, size, dir);
+
+	for (i = 0; i < (size / PAGE_SIZE); i++)
+		pte_clear(&init_mm, (void *) vaddr + (i * PAGE_SIZE), ptep + i);
+
+	flush_cache_vunmap(vaddr, vaddr + size);
+	flush_tlb_kernel_range(vaddr, vaddr + size);
+}
+
+void ion_device_sync(struct ion_device *dev, struct sg_table *sgt,
+			enum dma_data_direction dir,
+			ion_device_sync_func sync, bool memzero)
+{
+	struct scatterlist *sg;
+	int page_idx, pte_idx, i;
+	unsigned long vaddr;
+	size_t sum = 0;
+	pte_t *ptep;
+
+	if (!memzero && !sync)
+		return;
+
+	down(&dev->vm_sem);
+
+	page_idx = atomic_pop(&dev->page_idx, VM_PAGE_COUNT_WIDTH);
+	BUG_ON((page_idx < 0) || (page_idx >= VM_PAGE_COUNT));
+
+	pte_idx = page_idx * (SZ_1M / PAGE_SIZE);
+	ptep = dev->pte[pte_idx];
+	vaddr = (unsigned long) dev->reserved_vm_area->addr +
+				(SZ_1M * page_idx);
+
+	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+		int j;
+
+		if (!PageHighMem(sg_page(sg))) {
+			if (memzero)
+				memset(page_address(sg_page(sg)),
+							0, sg->length);
+			if (sync)
+				sync(page_address(sg_page(sg)),
+							sg->length, dir);
+			continue;
+		}
+
+		for (j = 0; j < (sg->length / PAGE_SIZE); j++) {
+			set_pte_at(&init_mm, vaddr, ptep,
+					mk_pte(sg_page(sg) + j, PAGE_KERNEL));
+			ptep++;
+			vaddr += PAGE_SIZE;
+			sum += PAGE_SIZE;
+
+			if (sum == SZ_1M) {
+				ptep = dev->pte[pte_idx];
+				vaddr =
+				(unsigned long) dev->reserved_vm_area->addr
+					+ (SZ_1M * page_idx);
+
+				ion_device_sync_and_unmap(vaddr,
+					ptep, sum, dir, sync, memzero);
+				sum = 0;
+			}
+		}
+	}
+
+	if (sum != 0) {
+		ion_device_sync_and_unmap(
+			(unsigned long) dev->reserved_vm_area->addr +
+				(SZ_1M * page_idx),
+			dev->pte[pte_idx], sum, dir, sync, memzero);
+	}
+
+	atomic_push(&dev->page_idx, page_idx, VM_PAGE_COUNT_WIDTH);
+
+	up(&dev->vm_sem);
+}
+
+static int ion_device_reserve_vm(struct ion_device *dev)
+{
+	int i;
+
+	atomic_set(&dev->page_idx, -1);
+
+	for (i = VM_PAGE_COUNT - 1; i >= 0; i--) {
+		BUG_ON(i >= (1 << VM_PAGE_COUNT_WIDTH));
+		atomic_push(&dev->page_idx, i, VM_PAGE_COUNT_WIDTH);
+	}
+
+	sema_init(&dev->vm_sem, VM_PAGE_COUNT);
+	dev->pte = page_address(
+			alloc_pages(GFP_KERNEL,
+				get_order(((SZ_1M / PAGE_SIZE) *
+						VM_PAGE_COUNT) *
+						sizeof(*dev->pte))));
+	dev->reserved_vm_area = alloc_vm_area(SZ_1M *
+						VM_PAGE_COUNT, dev->pte);
+	if (!dev->reserved_vm_area) {
+		pr_err("%s: Failed to allocate vm area\n", __func__);
+		return -ENOMEM;
+	}
+
+	return 0;
+}
+
 struct ion_device *ion_device_create(long (*custom_ioctl)
 				     (struct ion_client *client,
 				      unsigned int cmd,
@@ -1416,6 +1743,11 @@ struct ion_device *ion_device_create(long (*custom_ioctl)
 	init_rwsem(&idev->lock);
 	plist_head_init(&idev->heaps);
 	idev->clients = RB_ROOT;
+
+	ret = ion_device_reserve_vm(idev);
+	if (ret)
+		panic("ion: failed to reserve vm area\n");
+
 	return idev;
 }
 
@@ -1423,6 +1755,7 @@ void ion_device_destroy(struct ion_device *dev)
 {
 	misc_deregister(&dev->dev);
 	/* XXX need to free the heaps and clients ? */
+	free_vm_area(dev->reserved_vm_area);
 	kfree(dev);
 }
 
@@ -1459,4 +1792,90 @@ void __init ion_reserve(struct ion_platform_data *data)
 			data->heaps[i].base,
 			data->heaps[i].size);
 	}
+}
+
+static struct ion_iovm_map *ion_buffer_iova_create(struct ion_buffer *buffer,
+			struct device *dev, enum dma_data_direction dir, int id)
+{
+	/* Must be called under buffer->lock held */
+	struct ion_iovm_map *iovm_map;
+
+	iovm_map = kzalloc(sizeof(struct ion_iovm_map), GFP_KERNEL);
+	if (!iovm_map) {
+		pr_err("%s: Failed to allocate ion_iovm_map for %s\n",
+			__func__, dev_name(dev));
+		return ERR_PTR(-ENOMEM);
+	}
+
+	iovm_map->iova = iovmm_map(dev, buffer->sg_table->sgl, 0, buffer->size,
+					dir, id);
+	if (IS_ERR_VALUE(iovm_map->iova)) {
+		kfree(iovm_map);
+		pr_err("%s: Unable to allocate IOVA for %s\n",
+			__func__, dev_name(dev));
+		return ERR_PTR(iovm_map->iova);
+	}
+
+	iovm_map->region_id = id;
+	iovm_map->dev = dev;
+	iovm_map->map_cnt = 1;
+
+	return iovm_map;
+}
+
+dma_addr_t ion_iovmm_map(struct dma_buf_attachment *attachment,
+			 off_t offset, size_t size,
+			 enum dma_data_direction direction, int id)
+{
+	struct dma_buf *dmabuf = attachment->dmabuf;
+	struct ion_buffer *buffer = dmabuf->priv;
+	struct ion_iovm_map *iovm_map;
+
+	BUG_ON(dmabuf->ops != &dma_buf_ops);
+
+	mutex_lock(&buffer->lock);
+	list_for_each_entry(iovm_map, &buffer->iovas, list) {
+		if ((attachment->dev == iovm_map->dev) &&
+				(id == iovm_map->region_id)) {
+			iovm_map->map_cnt++;
+			mutex_unlock(&buffer->lock);
+			return iovm_map->iova;
+		}
+	}
+
+	iovm_map = ion_buffer_iova_create(buffer, attachment->dev, direction, id);
+	if (IS_ERR(iovm_map)) {
+		mutex_unlock(&buffer->lock);
+		return PTR_ERR(iovm_map);
+	}
+
+	list_add_tail(&iovm_map->list, &buffer->iovas);
+	mutex_unlock(&buffer->lock);
+
+	return iovm_map->iova;
+}
+
+void ion_iovmm_unmap(struct dma_buf_attachment *attachment, dma_addr_t iova)
+{
+	struct ion_iovm_map *iovm_map;
+	struct dma_buf * dmabuf = attachment->dmabuf;
+	struct device *dev = attachment->dev;
+	struct ion_buffer *buffer = attachment->dmabuf->priv;
+
+	BUG_ON(dmabuf->ops != &dma_buf_ops);
+
+	mutex_lock(&buffer->lock);
+	list_for_each_entry(iovm_map, &buffer->iovas, list) {
+		if ((dev == iovm_map->dev) && (iova == iovm_map->iova)) {
+			if (WARN_ON(iovm_map->map_cnt-- == 0))
+				iovm_map->map_cnt = 0;
+			mutex_unlock(&buffer->lock);
+			return;
+		}
+	}
+
+	pr_warn("%s: IOVA %x is not found for %s\n",
+		__func__, iova, dev_name(dev));
+
+	mutex_unlock(&buffer->lock);
 }
